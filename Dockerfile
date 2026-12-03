@@ -16,7 +16,10 @@ COPY app /app/app
 
 # The service is fully offline at runtime: it only invokes the local openssl
 # binary and never contacts any network service.
+# CHAIN_PLANNER_VERIFY_WORKERS caps how many `openssl verify` subprocesses may
+# run concurrently inside this service process (shared by all requests).
 ENV OPENSSL_BIN=openssl \
+    CHAIN_PLANNER_VERIFY_WORKERS=4 \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 

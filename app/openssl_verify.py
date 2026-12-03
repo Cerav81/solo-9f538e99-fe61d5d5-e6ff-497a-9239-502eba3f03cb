@@ -18,6 +18,23 @@ are scrubbed.  Validity at the activation instant (``-attime``), TLS server
 purpose (``-purpose sslserver``) and the DNS name (``-verify_hostname``) are all
 enforced by OpenSSL itself.
 
+Concurrency
+-----------
+All ``openssl verify`` subprocesses of the whole service process run on a
+single process-wide :class:`VerificationPool` (a bounded thread pool).  The
+pool size — the maximum number of OpenSSL processes running at any instant —
+is configurable with the ``CHAIN_PLANNER_VERIFY_WORKERS`` environment
+variable and is shared by every in-flight planning request ("试配").  A
+verification that has started keeps its slot until the subprocess exits; a
+queued (not yet started) verification can be cancelled, which is how the
+planner drops work that becomes useless once a conclusion is reached.
+
+Each planning request uses its own :class:`OpenSSLVerifier`, whose memo table
+maps a verification key to the *Future* of its outcome.  The common-chain
+search and all per-group searches of the same request therefore reuse each
+other's results (cache hits never spawn a second subprocess), while different
+requests stay isolated.
+
 The result (exit code, combined output, exact argv and OpenSSL version) is
 returned and embedded in the API response for auditability.
 """
@@ -28,12 +45,30 @@ import hashlib
 import os
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 
 from .certstore import split_pem_blocks
 
 # Environment variables that could make OpenSSL load extra trust anchors.
 _SCRUB_ENV = ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSL_CERT_PATH")
+
+#: Environment variable with the process-wide cap on concurrent
+#: ``openssl verify`` subprocesses (shared by all planning requests).
+VERIFY_WORKERS_ENV = "CHAIN_PLANNER_VERIFY_WORKERS"
+DEFAULT_VERIFY_WORKERS = 4
+MAX_VERIFY_WORKERS = 64
+
+
+def verify_workers_from_env() -> int:
+    """Read the configured verification-process cap (clamped to 1..64)."""
+    raw = os.environ.get(VERIFY_WORKERS_ENV, "")
+    try:
+        workers = int(raw)
+    except (TypeError, ValueError):
+        workers = DEFAULT_VERIFY_WORKERS
+    return min(max(workers, 1), MAX_VERIFY_WORKERS)
 
 
 @dataclass
@@ -58,18 +93,138 @@ class VerifyOutcome:
         }
 
 
-class OpenSSLVerifier:
-    """Memoizing wrapper around the ``openssl verify`` command."""
+class VerificationPool:
+    """Process-wide bounded pool of OpenSSL verification workers.
 
-    def __init__(self, binary: str = "openssl", timeout: float = 30.0) -> None:
+    At most ``max_workers`` ``openssl verify`` subprocesses run concurrently
+    in the whole service process, no matter how many planning requests are in
+    flight.  A submitted verification occupies its worker (slot) from the
+    moment it starts until the subprocess exits; submissions made while every
+    worker is busy wait in the pool queue and may still be cancelled before
+    they start.
+    """
+
+    _shared: "VerificationPool | None" = None
+    _shared_lock = threading.Lock()
+
+    def __init__(self, max_workers: int) -> None:
+        self.max_workers = max(1, int(max_workers))
+        self._executor = ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="openssl-verify",
+        )
+
+    @classmethod
+    def shared(cls) -> "VerificationPool":
+        """Return the lazily created process-wide pool (env-configured size)."""
+        with cls._shared_lock:
+            if cls._shared is None:
+                cls._shared = cls(verify_workers_from_env())
+            return cls._shared
+
+    def submit(self, fn, /, **kwargs) -> Future:
+        return self._executor.submit(fn, **kwargs)
+
+
+class OpenSSLVerifier:
+    """Memoizing wrapper around the ``openssl verify`` command.
+
+    One verifier backs one planning request: its memo table is shared by the
+    common-chain search and every per-group search of that request.  Actual
+    subprocesses run on the shared :class:`VerificationPool`.
+    """
+
+    def __init__(self, binary: str = "openssl", timeout: float = 30.0,
+                 pool: VerificationPool | None = None) -> None:
         self.binary = binary
         self.timeout = timeout
+        self._pool = pool
         self._version = self._detect_version()
         self._no_castore = self._detect_no_castore()
-        self._cache: dict[str, VerifyOutcome] = {}
+        # Verification key -> Future[VerifyOutcome].  A completed future *is*
+        # the memo entry, so repeated lookups of the same key never spawn a
+        # second subprocess; entries cancelled before they started are
+        # transparently resubmitted.
+        self._futures: dict[str, Future] = {}
+        self._lock = threading.Lock()
         # Number of actual subprocess invocations (cache misses).
         self.invocations = 0
 
+    # ------------------------------------------------------------------ pool
+    @property
+    def pool(self) -> VerificationPool:
+        if self._pool is None:
+            self._pool = VerificationPool.shared()
+        return self._pool
+
+    @property
+    def max_parallel(self) -> int:
+        """Process-wide cap on concurrent OpenSSL subprocesses."""
+        return self.pool.max_workers
+
+    # -------------------------------------------------------------- memoization
+    def _cache_key(self, *, chain_pem: str, roots_pem: str,
+                   activation_epoch: int, domain: str) -> str:
+        return "|".join(
+            [
+                hashlib.sha256(chain_pem.encode("utf-8")).hexdigest(),
+                hashlib.sha256(roots_pem.encode("utf-8")).hexdigest(),
+                str(activation_epoch),
+                domain,
+            ]
+        )
+
+    def submit(
+        self,
+        *,
+        chain_pem: str,
+        roots_pem: str,
+        activation_epoch: int,
+        domain: str,
+    ) -> Future:
+        """Schedule a verification and return a ``Future[VerifyOutcome]``.
+
+        The same key submitted again (by any search of this request) returns
+        the same future — running, queued or already completed — so duplicate
+        verifications never reach OpenSSL twice.
+        """
+        key = self._cache_key(
+            chain_pem=chain_pem,
+            roots_pem=roots_pem,
+            activation_epoch=activation_epoch,
+            domain=domain,
+        )
+        with self._lock:
+            fut = self._futures.get(key)
+            if fut is not None and not fut.cancelled():
+                return fut
+            fut = self.pool.submit(
+                self._run,
+                chain_pem=chain_pem,
+                roots_pem=roots_pem,
+                activation_epoch=activation_epoch,
+                domain=domain,
+            )
+            self._futures[key] = fut
+            return fut
+
+    def verify_chain(
+        self,
+        *,
+        chain_pem: str,
+        roots_pem: str,
+        activation_epoch: int,
+        domain: str,
+    ) -> VerifyOutcome:
+        """Synchronous convenience wrapper around :meth:`submit`."""
+        return self.submit(
+            chain_pem=chain_pem,
+            roots_pem=roots_pem,
+            activation_epoch=activation_epoch,
+            domain=domain,
+        ).result()
+
+    # -------------------------------------------------------------- subprocess
     def _detect_version(self) -> str:
         try:
             proc = subprocess.run(
@@ -101,35 +256,6 @@ class OpenSSLVerifier:
     def version(self) -> str:
         return self._version
 
-    def verify_chain(
-        self,
-        *,
-        chain_pem: str,
-        roots_pem: str,
-        activation_epoch: int,
-        domain: str,
-    ) -> VerifyOutcome:
-        cache_key = "|".join(
-            [
-                hashlib.sha256(chain_pem.encode("utf-8")).hexdigest(),
-                hashlib.sha256(roots_pem.encode("utf-8")).hexdigest(),
-                str(activation_epoch),
-                domain,
-            ]
-        )
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        outcome = self._run(
-            chain_pem=chain_pem,
-            roots_pem=roots_pem,
-            activation_epoch=activation_epoch,
-            domain=domain,
-        )
-        self._cache[cache_key] = outcome
-        return outcome
-
     def _run(
         self,
         *,
@@ -138,7 +264,11 @@ class OpenSSLVerifier:
         activation_epoch: int,
         domain: str,
     ) -> VerifyOutcome:
-        self.invocations += 1
+        # The subprocess is about to start: count it and hold the pool slot
+        # until openssl exits (the worker thread stays occupied for the whole
+        # run, which is exactly the slot semantics the pool enforces).
+        with self._lock:
+            self.invocations += 1
         try:
             chain_blocks = split_pem_blocks(chain_pem, label="deployed chain")
         except Exception as exc:

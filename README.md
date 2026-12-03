@@ -27,6 +27,13 @@ docker compose up --build
 `python:3.12-slim`，安装 `openssl` CLI 与 `requirements.txt` 中的依赖，内置
 健康检查与 `/tmp` 临时卷。
 
+运行期可调环境变量：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `OPENSSL_BIN` | `openssl` | OpenSSL 可执行文件路径 |
+| `CHAIN_PLANNER_VERIFY_WORKERS` | `4` | **同一服务进程内**允许同时运行的 `openssl verify` 子进程数上限（1–64）。所有试配请求共用该名额：已启动的核验直到子进程退出才释放名额，排队中的核验在结论已定后会被撤销 |
+
 在 `/docs` 页面：找到 **POST /api/v1/chain/plan** → **Try it out** → 粘贴请求
 JSON → **Execute**。
 
@@ -119,11 +126,19 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 2. **邻接签发边**：对“子证书 `c` → 父证书 `p`”要求
    `c.issuer` 与 `p.subject` 的 DER Name 精确相等，且 `p` 的公钥能验过 `c` 的
    签名（`verify_directly_issued_by`）。边结果按证书哈希缓存。
-3. **链搜索（字节最优）**：状态为候选下标序列（不重复使用证书），代价为
+3. **链搜索（字节最优，并行核验）**：状态为候选下标序列（不重复使用证书），代价为
    `叶 DER + Σ 选中候选 DER`。用按字节数排序的 best-first（Dijkstra）枚举所有
    邻接合法的有序链；每个弹出的前缀本身就是一条可部署链，立即交给 OpenSSL
-   判定。第一条被**所有组** OpenSSL 通过且不超 `cap_bytes` 的链即全局最小字节
-   共同链（扩展只增字节，故首次命中即最优）。堆耗尽则无共同链。
+   判定。弹出顺序与串行版完全一致（弹出时按原顺序扩展堆），但**多条候选链的
+   OpenSSL 核验并行进行**：
+   - 所有核验跑在**进程级共享核验池**（大小即 `CHAIN_PLANNER_VERIFY_WORKERS`）上，
+     即使只试一个终端组，只要还有空闲名额，多条可独立核验的候选链也会并行调用
+     OpenSSL；多台网关同时试配（并发请求）共用同一名额上限；
+   - 结论规则与串行版严格等价：取“弹出序号最小、且之前弹出的状态全部已判定失败”
+     的通过链。因此**即使长链先核验通过，共同链与各组单配仍选最短链；等长时沿用
+     原选择顺序**，与核验进程实际完成的先后无关；
+   - 结论已定后，本次搜索已提交但**还没开始**的核验一律撤销（`Future.cancel()`），
+     已启动的核验继续跑到退出、结果仍留在本次试配的缓存里供后续搜索复用。
 4. **OpenSSL 终判（唯一验收标准）**：把返回的链字符串原样写入临时目录，拆出
    叶证书为目标、其余块为 `-untrusted`，各组根拼接为 `roots.pem`，执行：
 
@@ -146,7 +161,9 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
      CA 需 `CA:TRUE`/`keyCertSign`）；
    - 域名由 `-verify_hostname` 判定（不匹配输出 `hostname mismatch`）；
    - 命令、退出码、合并输出与 OpenSSL 版本都回传响应，可审计、可复算。
-   - 核验结果按（链哈希、根哈希、时刻、域名） memoize，共同搜索与逐组搜索共享。
+   - 核验结果按（链哈希、根哈希、时刻、域名）在**同一次试配内** memoize：共同链
+     搜索与逐组搜索共享已得的核验结果（同一 key 的并发提交共享同一个 Future，
+     不会重复调用 OpenSSL）；不同请求之间互不复用。
 5. **无共同链的逐组评估**：对每组单独跑同一搜索（限额为其有效限额）；失败时
    再做一次不限字节搜索以区分“根本配不出”与“能配但超限”，并给出最小字节数。
 
@@ -215,27 +232,53 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 （脚本会自行生成夹具到 `test-work/selftest-pki/` 并写出
 `selftest-report.txt` 与可粘贴的 `request-*.json`）。
 
+### 并行核验自测 `scripts/parallel_selftest.py`（30 项）
+
+针对本次并行化改动的专项测试，内置一个**可注入人工延迟的 OpenSSL 替身**
+（按链中证书数延迟、记录每次核验的开始/结束时间，最后仍委托真实 OpenSSL
+判定），覆盖：
+
+- **A 组（进程内规划器级）**：并行搜索结果与串行窗口结果、期望最小字节及
+  等长 tie 顺序完全一致；**短链晚回**（短链核验被人为调慢、长链先完成）时
+  仍返回最短链；结论已定后**排队中的核验被撤销**且从未到达 OpenSSL；同一次
+  试配中共同链搜索与逐组搜索**复用**核验结果（逐组搜索新增 0 次调用）。
+- **B 组（HTTP 端到端，专用实例）**：`CHAIN_PLANNER_VERIFY_WORKERS=6` 且短链
+  被调慢时，API 仍返回最短的 `L→A→C`（日志证明 4 证链先于 3 证链核验通过）；
+  `=2` 时 **6 个并发请求**（3 cross + 3 nocommon，模拟多台网关同时试配）全部
+  得到正确结果，且日志扫描证实同时运行的 OpenSSL 进程数**恰好不超过 2**；
+  组级限额“配得成但超限”的组回报 `CHAIN_EXCEEDS_LIMIT` 及最短链字节数。
+
+最近一次在本仓库环境的运行结果：
+
+```
+== RESULT: 30 passed, 0 failed, 30 total ==
+```
+
+复现：`python3 scripts/parallel_selftest.py`（自行生成夹具、按端口 8101/8102
+自起自停专用服务实例；需要本机已安装 `requirements.txt` 依赖与 OpenSSL）。
+
 ---
 
 ## 5. 仓库结构
 
 ```
 Dockerfile              # python:3.12-slim + openssl + 依赖
-docker-compose.yml      # 8080:8000、健康检查、/tmp tmpfs
+docker-compose.yml      # 8080:8000、健康检查、/tmp tmpfs、核验进程数上限配置
 requirements.txt        # fastapi/uvicorn/pydantic/cryptography 固定版本
 .dockerignore
 app/
   main.py               # FastAPI、离线 /docs（内置 Swagger 资源）、路由、异常处理
   schemas.py            # 请求/响应 Pydantic 模型与校验
   certstore.py          # PEM 拆分/解析、证书元数据、签发边图、时间/域名归一
-  openssl_verify.py     # openssl verify 子进程封装（隔离信任、缓存、审计）
-  planner.py            # 按 DER 字节最小的 best-first 链搜索
+  openssl_verify.py     # openssl verify 子进程封装 + 进程级共享核验池（隔离信任、缓存、审计）
+  planner.py            # 按 DER 字节最小的 best-first 链搜索（并行核验调度）
   service.py            # 编排：解析→共同搜索→逐组评估→响应组装
   static/swagger/       # 内置 Swagger UI 5.x 资源（离线 /docs）
 scripts/
   make_fixtures.sh      # OpenSSL 生成交叉签名/无共同链两套 PKI
   payload_from_fixtures.py  # 生成可粘贴 /docs 的请求 JSON
   selftest.py           # 55 项端到端自测 + 独立暴力 OpenSSL 预言机
+  parallel_selftest.py  # 30 项并行核验专项自测（短链晚回/并发试配/撤销/复用）
 test-work/              # （gitignore）生成的夹具、请求体与报告
 ```
 
@@ -251,11 +294,22 @@ test-work/              # （gitignore）生成的夹具、请求体与报告
   全链 DER 字节上限；组级限额可选；共同链与逐组结论两种响应。
 - 严格的“相邻逐级签发 + 不含自签根”有序链构造；交叉证书按 DER 身份分别参与。
 - 字节数按整条链 DER 总和计量；best-first 保证返回限额内全组通过的**最小字节**链。
+- **并行 OpenSSL 核验（本次优化）**：
+  - 进程级共享核验池，`CHAIN_PLANNER_VERIFY_WORKERS`（默认 4，1–64）限制同一
+    服务进程内同时运行的 `openssl verify` 子进程数；所有试配请求共用该上限，
+    已启动的核验直到子进程退出才释放名额；
+  - 有空闲名额时，即使只试一个终端组，多条可独立核验的候选链也并行调用
+    OpenSSL（每个搜索保持 `2×workers` 的在途窗口）；
+  - 结果与串行版严格等价：弹出顺序不变，取“序号最小且前序全部失败”的通过链——
+    **长链先通过也仍选最短链，等长沿用原选择顺序**；
+  - 结论已定后撤销还没开始且用不上的核验；已启动核验的结果留在本次试配缓存中，
+    共同链搜索与逐组搜索继续复用（同一 key 共享同一 Future）。
 - 每组都用 OpenSSL CLI 核验**同一份返回链**，只信任该组根，覆盖启用时刻有效性、
   `sslserver` 用途与域名；响应带完整命令与输出供审计。
-- 无共同链时逐组给出“同一限额内能否单独配成”、最小链/大小或超限/不可核验诊断。
-- Dockerfile + Docker Compose（含 openssl、健康检查）、PKI 夹具脚本、
-  payload 助手、55 项端到端自测与独立预言机、本说明。
+- 无共同链时逐组给出“同一限额内能否单独配成”、最小链/大小或超限/不可核验诊断；
+  配得成但超组级限额的组回报最短链字节数（`CHAIN_EXCEEDS_LIMIT`）。
+- Dockerfile + Docker Compose（含 openssl、健康检查、核验进程数配置）、PKI 夹具
+  脚本、payload 助手、55 项端到端自测与独立预言机、30 项并行专项自测、本说明。
 
 ### 已验证（本工作环境实测）
 
@@ -265,8 +319,20 @@ test-work/              # （gitignore）生成的夹具、请求体与报告
 - 系统 OpenSSL 3.0.22 下，手工矩阵确认：`L+A+C` 与 `L+B+D` 对旧/新两组
   严格隔离核验均 `OK`；`L+A` 仅旧组、`L+B` 仅新组；2030 时刻报过期、
   错误域名报 `hostname mismatch`。
-- `scripts/selftest.py` 对运行中的 HTTP 服务 **55/55 全部通过**，且 API 的最优
-  大小/逐组大小与独立暴力枚举 + 直接 OpenSSL 核验的预言机完全一致。
+- `scripts/selftest.py` 对运行中的 HTTP 服务 **55/55 全部通过**（并行化后回归），
+  且 API 的最优大小/逐组大小与独立暴力枚举 + 直接 OpenSSL 核验的预言机完全一致。
+- `scripts/parallel_selftest.py` **30/30 全部通过**：
+  - 短链晚回：人为让短链核验变慢（3 证链延迟 1.8s、4 证链 0.3s），日志证实
+    4 证链先于 3 证链核验通过，API 与规划器仍返回最短的 `L→A→C`（2633 B），
+    等长的 `L→B→D` 不抢占（沿用原选择顺序）；
+  - 多台网关同时试配：`CHAIN_PLANNER_VERIFY_WORKERS=2` 时 6 个并发请求
+    （3 cross + 3 nocommon）全部返回正确结果，核验日志扫描显示同时运行的
+    OpenSSL 进程数峰值恰为 2（上限被遵守且确实并行）；
+  - 撤销：结论后排队核验被 `cancel()`（专项断言 `cancelled_pending ≥ 1` 且
+    被取消者从未到达 OpenSSL）；复用：逐组搜索相对共同搜索新增 0 次调用；
+  - 组级限额超限的组回报 `CHAIN_EXCEEDS_LIMIT` 与最短链字节数（1774 B）。
+- 另做一致性压测：同一 cross 场景在核验池 1/2/3/4/8 下各重复 3 次，结果全部
+  相同（`L→A→C`，2633 B）；nocommon 在各池大小下均稳定判无共同链。
 - `docker-compose.yml` 通过 YAML 解析与配置核对；Python 文件均通过编译/导入。
 
 ### 待完成 / 已知限制
@@ -275,12 +341,15 @@ test-work/              # （gitignore）生成的夹具、请求体与报告
   因此 `docker compose up --build` 未在本机实际执行；镜像与编排已按标准方式编写、
   依赖版本与实测一致，请在有 Docker 的环境执行一次
   `docker compose up --build` 并跑 `python3 scripts/selftest.py --base-url http://localhost:8080`
-  做容器化验收。
+  与 `python3 scripts/parallel_selftest.py` 做容器化验收。
+- 核验进程数上限是**每个服务进程**的口径；若用 `uvicorn --workers N` 或多副本
+  部署，每个进程各有自己的核验池（Compose 默认单进程，符合本需求语义）。
 - 服务定位为离线内网/运维工具，**未内置鉴权与 TLS 监听**；生产部署应由网关/
   反向代理或网络策略限制访问。
 - 搜索设有 100,000 状态的安全阀，超出返回 `500 SEARCH_SPACE_TOO_LARGE`；
   12 候选与真实 PKI 的稀疏签发图下不会触发（自测最大枚举仅 65 个排列）。
+  并行化后该阀值统计的是弹出状态数，达到上限时在途核验会跑完再结论。
 - 内置 Swagger UI 资源取自 `swagger-ui-dist@5`（已随仓库 vendored，含许可证
   文件）；若有严格供应链要求，可替换为内部托管的同版本资源。
 - 按约定未主动创建 git commit；全部改动位于工作区，可自行核对 `git status`
-  与 `git diff`（新文件未跟踪）。
+  与 `git diff`。

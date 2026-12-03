@@ -10,6 +10,10 @@ services:
       - "8080:8000"
     environment:
       - OPENSSL_BIN=openssl
+      # Process-wide cap on concurrent `openssl verify` subprocesses, shared
+      # by all in-flight planning requests (several gateways can be planned
+      # at once; each started verification holds its slot until it exits).
+      - CHAIN_PLANNER_VERIFY_WORKERS=4
     restart: unless-stopped
     # Read-only root filesystem is fine: the app only writes temporary files
     # under /tmp while running openssl verification.
